@@ -1,0 +1,11 @@
+/target/
+/.lab/
+/keys/
+ironcrypt.toml
+*.pem
+*.enc
+*.bin
+.env
+.DS_Store
+*.swp
+*~
