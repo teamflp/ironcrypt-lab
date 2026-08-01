@@ -27,11 +27,16 @@ cargo run -- all
 
 | Commande | Ce qu’elle vérifie |
 |----------|--------------------|
-| `cargo run -- password` | `encrypt_password` / `verify_password` + refus mauvais mot de passe + pas de fuite `$argon2` |
-| `cargo run -- file roundtrip` | `encrypt_stream` / `decrypt_stream` sur un fichier |
+| `cargo run -- password` | `encrypt_password` / `verify_password` + refus mauvais mdp + pas de fuite `$argon2` |
+| `cargo run -- file roundtrip` | `encrypt_stream` / `decrypt_stream` (AES-GCM) + refus mauvais mdp |
+| `cargo run -- chacha` | même flux avec `ChaCha20Poly1305` |
+| `cargo run -- signed-file` | stream chiffré **et** signé (verifying_key) |
 | `cargo run -- blob` | `encrypt_binary_data` / `decrypt_binary_data` |
-| `cargo run -- negative` | ciphertext altéré → déchiffrement rejeté |
-| `cargo run -- all` | les 4 scénarios dans un workspace temporaire |
+| `cargo run -- sign` | `sign` / `verify` + refus message altéré |
+| `cargo run -- rotate` | `re_encrypt_data` v1 → v2 puis déchiffrement |
+| `cargo run -- criteria` | `PasswordCriteria::validate` (faible vs fort) |
+| `cargo run -- negative` | ciphertext JSON altéré → déchiffrement rejeté |
+| `cargo run -- all` | tous les scénarios dans un workspace temporaire |
 
 Options globales :
 

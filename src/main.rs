@@ -1,16 +1,30 @@
-//! IronCrypt Lab — consumer app used to validate the library API before crates.io.
+//! # ironcrypt-lab
 //!
-//! Scenarios:
-//! - `password`  — encrypt + verify a password (happy path + wrong password)
-//! - `file`      — stream-encrypt / decrypt a file
-//! - `blob`      — binary round-trip via encrypt_binary_data
-//! - `negative`  — tampered ciphertext must fail to decrypt
-//! - `all`       — run every scenario in a fresh temp workspace
+//! Application **consommateur** d’IronCrypt (pas le crate lui-même).
+//! Sert à valider l’API publique avant une publication crates.io.
+//!
+//! ## Scénarios CLI
+//!
+//! | Commande        | API exercée |
+//! |-----------------|-------------|
+//! | `password`      | `encrypt_password` / `verify_password` |
+//! | `file …`        | `encrypt_stream` / `decrypt_stream` |
+//! | `blob`          | `encrypt_binary_data` / `decrypt_binary_data` |
+//! | `sign`          | `sign` / `verify` |
+//! | `rotate`        | `re_encrypt_data` (v1 → v2) |
+//! | `criteria`      | `PasswordCriteria::validate` |
+//! | `chacha`        | stream avec `ChaCha20Poly1305` |
+//! | `signed-file`   | stream chiffré **et** signé |
+//! | `negative`      | ciphertext altéré doit échouer |
+//! | `all`           | enchaîne tout dans un workspace temporaire |
+//!
+//! Lancer : `cargo run -- all`
 
 use clap::{Parser, Subcommand};
 use ironcrypt::{
     algorithms::SymmetricAlgorithm, config::KeyManagementConfig, decrypt_stream, encrypt_stream,
-    load_any_private_key, Argon2Config, DataType, EncryptedData, IronCrypt, IronCryptConfig,
+    generate_rsa_keys, load_any_private_key, save_keys_to_files, Argon2Config, DataType,
+    EncryptedData, IronCrypt, IronCryptConfig, PasswordCriteria, PrivateKey, PublicKey,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -18,21 +32,25 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ironcrypt-lab",
-    about = "Concrete IronCrypt consumer — validate the library before crates.io"
+    about = "Consommateur IronCrypt — valide l'API avant crates.io"
 )]
 struct Cli {
-    /// Path to an ironcrypt.toml (optional; secure defaults otherwise).
+    /// Fichier TOML IronCrypt (sinon defaults). Équivalent : `IRONCRYPT_CONFIG_FILE`.
     #[arg(long, global = true, env = "IRONCRYPT_CONFIG_FILE")]
     config: Option<PathBuf>,
 
-    /// Directory where RSA keys are stored / generated.
+    /// Répertoire des clés RSA (générées à la volée si absentes).
     #[arg(long, global = true, default_value = ".lab/keys")]
     keys_dir: PathBuf,
 
-    /// Key version label used for recipients.
+    /// Version de clé utilisée comme destinataire (ex. `v1`).
     #[arg(long, global = true, default_value = "v1")]
     key_version: String,
 
@@ -42,30 +60,52 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Encrypt then verify a password (plus a deliberate wrong-password check).
+    /// Chiffre puis vérifie un mot de passe (+ refus du mauvais mot de passe).
     Password {
         #[arg(long, default_value = "LabStr0ng!Pass99")]
         password: String,
     },
-    /// Stream-encrypt / decrypt a file.
+    /// Chiffre / déchiffre un fichier en streaming.
     File {
         #[command(subcommand)]
         action: FileAction,
     },
-    /// Encrypt/decrypt an arbitrary binary blob in memory (JSON envelope).
+    /// Round-trip d’un blob binaire (enveloppe JSON en mémoire).
     Blob {
-        /// Input file to encrypt (defaults to a small generated payload).
+        /// Fichier source (sinon un petit payload de démo).
         #[arg(long)]
         input: Option<PathBuf>,
         #[arg(long, default_value = "LabStr0ng!Pass99")]
         password: String,
     },
-    /// Prove that a tampered ciphertext is rejected.
+    /// Signe un message puis vérifie la signature (et refuse un message altéré).
+    Sign {
+        #[arg(long, default_value = "message a signer pour le lab")]
+        message: String,
+    },
+    /// Re-chiffre un blob de la clé v1 vers une nouvelle clé v2 (`re_encrypt_data`).
+    Rotate {
+        #[arg(long, default_value = "LabStr0ng!Pass99")]
+        password: String,
+    },
+    /// Vérifie qu’un mot de passe trop faible est rejeté par `PasswordCriteria`.
+    Criteria,
+    /// Round-trip fichier avec XChaCha20-Poly1305 au lieu d’AES-GCM.
+    Chacha {
+        #[arg(long, default_value = "LabStr0ng!Pass99")]
+        password: String,
+    },
+    /// Fichier chiffré avec signature du plaintext dans l’en-tête du stream.
+    SignedFile {
+        #[arg(long, default_value = "LabStr0ng!Pass99")]
+        password: String,
+    },
+    /// Ciphertext JSON volontairement altéré → déchiffrement doit échouer.
     Negative {
         #[arg(long, default_value = "LabStr0ng!Pass99")]
         password: String,
     },
-    /// Run password + file + blob + negative in an isolated temp workspace.
+    /// Enchaîne tous les scénarios dans un répertoire temporaire isolé.
     All,
 }
 
@@ -87,12 +127,16 @@ enum FileAction {
         #[arg(long, default_value = "LabStr0ng!Pass99")]
         password: String,
     },
-    /// Encrypt then decrypt a sample file and compare hashes.
+    /// Chiffre puis déchiffre un fichier d’exemple et compare les hashes.
     Roundtrip {
         #[arg(long, default_value = "LabStr0ng!Pass99")]
         password: String,
     },
 }
+
+// ---------------------------------------------------------------------------
+// Entrée
+// ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -122,14 +166,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 password,
             } => {
                 let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
-                file_encrypt(&crypt, &input, &output, password, &cli.key_version)?;
+                file_encrypt(
+                    &crypt,
+                    &input,
+                    &output,
+                    password,
+                    &cli.key_version,
+                    SymmetricAlgorithm::Aes256Gcm,
+                    None,
+                )?;
             }
             FileAction::Decrypt {
                 input,
                 output,
                 password,
             } => {
-                // Ensure key material exists / is loadable under keys_dir.
+                // Garantit que le matériel de clé existe sous keys_dir.
                 let _crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
                 file_decrypt(
                     &cli.keys_dir,
@@ -137,38 +189,134 @@ async fn run(cli: Cli) -> Result<(), String> {
                     &input,
                     &output,
                     &password,
+                    None,
                 )?;
             }
             FileAction::Roundtrip { password } => {
                 let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
-                scenario_file_roundtrip(&crypt, &cli.keys_dir, &password, &cli.key_version)?;
+                scenario_file_roundtrip(
+                    &crypt,
+                    &cli.keys_dir,
+                    &password,
+                    &cli.key_version,
+                    SymmetricAlgorithm::Aes256Gcm,
+                    false,
+                )?;
             }
         },
         Commands::Blob { input, password } => {
             let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
             scenario_blob(&crypt, input.as_deref(), &password)?;
         }
+        Commands::Sign { message } => {
+            let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
+            scenario_sign(&crypt, message.as_bytes())?;
+        }
+        Commands::Rotate { password } => {
+            let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
+            scenario_rotate(&crypt, &cli.keys_dir, &password)?;
+        }
+        Commands::Criteria => {
+            scenario_criteria()?;
+        }
+        Commands::Chacha { password } => {
+            let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
+            scenario_file_roundtrip(
+                &crypt,
+                &cli.keys_dir,
+                &password,
+                &cli.key_version,
+                SymmetricAlgorithm::ChaCha20Poly1305,
+                false,
+            )?;
+        }
+        Commands::SignedFile { password } => {
+            let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
+            scenario_file_roundtrip(
+                &crypt,
+                &cli.keys_dir,
+                &password,
+                &cli.key_version,
+                SymmetricAlgorithm::Aes256Gcm,
+                true, // avec signature
+            )?;
+        }
         Commands::Negative { password } => {
             let crypt = init_crypt(&cli.config, &cli.keys_dir, &cli.key_version).await?;
             scenario_negative(&crypt, &password)?;
         }
-        Commands::All => {
-            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let keys = tmp.path().join("keys");
-            let crypt = init_crypt(&cli.config, &keys, &cli.key_version).await?;
-            println!("== password ==");
-            scenario_password(&crypt, "LabStr0ng!Pass99")?;
-            println!("\n== file roundtrip ==");
-            scenario_file_roundtrip(&crypt, &keys, "LabStr0ng!Pass99", &cli.key_version)?;
-            println!("\n== blob ==");
-            scenario_blob(&crypt, None, "LabStr0ng!Pass99")?;
-            println!("\n== negative ==");
-            scenario_negative(&crypt, "LabStr0ng!Pass99")?;
-        }
+        Commands::All => run_all(&cli).await?,
     }
     Ok(())
 }
 
+/// Enchaîne tous les scénarios dans un tempdir pour ne pas polluer `.lab/`.
+async fn run_all(cli: &Cli) -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let keys = tmp.path().join("keys");
+    let crypt = init_crypt(&cli.config, &keys, &cli.key_version).await?;
+    let password = "LabStr0ng!Pass99";
+
+    println!("== password ==");
+    scenario_password(&crypt, password)?;
+
+    println!("\n== file roundtrip (AES-GCM) ==");
+    scenario_file_roundtrip(
+        &crypt,
+        &keys,
+        password,
+        &cli.key_version,
+        SymmetricAlgorithm::Aes256Gcm,
+        false,
+    )?;
+
+    println!("\n== file roundtrip (ChaCha20-Poly1305) ==");
+    scenario_file_roundtrip(
+        &crypt,
+        &keys,
+        password,
+        &cli.key_version,
+        SymmetricAlgorithm::ChaCha20Poly1305,
+        false,
+    )?;
+
+    println!("\n== signed file stream ==");
+    scenario_file_roundtrip(
+        &crypt,
+        &keys,
+        password,
+        &cli.key_version,
+        SymmetricAlgorithm::Aes256Gcm,
+        true,
+    )?;
+
+    println!("\n== blob ==");
+    scenario_blob(&crypt, None, password)?;
+
+    println!("\n== sign / verify ==");
+    scenario_sign(&crypt, b"ironcrypt-lab signature payload")?;
+
+    println!("\n== key rotation v1 -> v2 ==");
+    scenario_rotate(&crypt, &keys, password)?;
+
+    println!("\n== password criteria ==");
+    scenario_criteria()?;
+
+    println!("\n== negative (tamper) ==");
+    scenario_negative(&crypt, password)?;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Initialisation IronCrypt
+// ---------------------------------------------------------------------------
+
+/// Charge la config, force le répertoire de clés du lab, puis appelle `IronCrypt::new`.
+///
+/// Important pour un consommateur crates.io :
+/// - `default-features = false` côté Cargo.toml (pas besoin de cli/daemon/cloud)
+/// - le chemin des clés est **explicite** via `data_type_config` (pas de magie CWD)
 async fn init_crypt(
     config_path: &Option<PathBuf>,
     keys_dir: &Path,
@@ -187,7 +335,7 @@ async fn init_crypt(
         None => IronCryptConfig::default(),
     };
 
-    // Lab always pins key location so runs stay isolated / reproducible.
+    // Toujours pin le keystore du lab pour des runs reproductibles / isolés.
     let mut data_type_config = HashMap::new();
     data_type_config.insert(
         DataType::Generic,
@@ -199,7 +347,7 @@ async fn init_crypt(
     );
     config.data_type_config = Some(data_type_config);
 
-    // Slightly cheaper Argon2 for interactive lab runs unless config overrides.
+    // Argon2 un peu moins coûteux pour des runs interactifs (sauf si TOML fourni).
     if config_path.is_none() {
         config.argon2_memory_cost = 32768;
         config.argon2_time_cost = 2;
@@ -210,13 +358,26 @@ async fn init_crypt(
         .map_err(|e| format!("IronCrypt::new: {e}"))
 }
 
+fn argon_from(crypt: &IronCrypt) -> Argon2Config {
+    Argon2Config {
+        memory_cost: crypt.config.argon2_memory_cost,
+        time_cost: crypt.config.argon2_time_cost,
+        parallelism: crypt.config.argon2_parallelism,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scénarios
+// ---------------------------------------------------------------------------
+
+/// Mot de passe : chiffrement hybride + vérif + absence de fuite du hash Argon2.
 fn scenario_password(crypt: &IronCrypt, password: &str) -> Result<(), String> {
     println!("Encrypting password…");
     let json = crypt
         .encrypt_password(password)
         .map_err(|e| format!("encrypt_password: {e}"))?;
 
-    // Must not leak the Argon2 hash in cleartext JSON.
+    // Régression de sécu : le hash ne doit plus apparaître en clair dans le JSON.
     if json.contains("$argon2") {
         return Err("encrypted JSON leaks Argon2 hash in cleartext".into());
     }
@@ -229,6 +390,7 @@ fn scenario_password(crypt: &IronCrypt, password: &str) -> Result<(), String> {
     }
     println!("verify(correct) → true");
 
+    // Mauvais mot de passe : `false` ou erreur sont tous deux acceptables.
     match crypt.verify_password(&json, "WrongPassword!!!") {
         Ok(true) => return Err("wrong password unexpectedly verified".into()),
         Ok(false) => println!("verify(wrong) → false"),
@@ -239,30 +401,87 @@ fn scenario_password(crypt: &IronCrypt, password: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Round-trip fichier via l’API stream (AES-GCM ou ChaCha, optionnellement signé).
 fn scenario_file_roundtrip(
     crypt: &IronCrypt,
     keys_dir: &Path,
     password: &str,
     key_version: &str,
+    algo: SymmetricAlgorithm,
+    with_signature: bool,
 ) -> Result<(), String> {
     let dir = PathBuf::from(".lab");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let plain = dir.join("sample.txt");
-    let enc = dir.join("sample.txt.enc");
-    let out = dir.join("sample.out.txt");
 
-    let payload = b"ironcrypt-lab stream payload - hello from the consumer app\n";
-    fs::write(&plain, payload).map_err(|e| e.to_string())?;
+    // Noms distincts pour ne pas écraser les artefacts entre scénarios.
+    let tag = match (algo, with_signature) {
+        (SymmetricAlgorithm::ChaCha20Poly1305, _) => "chacha",
+        (_, true) => "signed",
+        _ => "aes",
+    };
+    let plain = dir.join(format!("sample-{tag}.txt"));
+    let enc = dir.join(format!("sample-{tag}.txt.enc"));
+    let out = dir.join(format!("sample-{tag}.out.txt"));
 
-    file_encrypt(crypt, &plain, &enc, password.to_string(), key_version)?;
-    file_decrypt(keys_dir, key_version, &enc, &out, password)?;
+    let payload = format!(
+        "ironcrypt-lab stream payload ({tag}) - hello from the consumer app\n"
+    );
+    fs::write(&plain, payload.as_bytes()).map_err(|e| e.to_string())?;
+
+    // Clé privée chargée uniquement si on signe / vérifie la signature.
+    let signing_private = if with_signature {
+        Some(load_private(keys_dir, key_version)?)
+    } else {
+        None
+    };
+    let signing = signing_private
+        .as_ref()
+        .map(|k| (k, key_version));
+
+    file_encrypt(
+        crypt,
+        &plain,
+        &enc,
+        password.to_string(),
+        key_version,
+        algo,
+        signing,
+    )?;
+
+    let verifying = if with_signature {
+        Some(crypt.public_key())
+    } else {
+        None
+    };
+    file_decrypt(
+        keys_dir,
+        key_version,
+        &enc,
+        &out,
+        password,
+        verifying,
+    )?;
+
+    // Contrôle négatif : mauvais mot de passe sur le même ciphertext.
+    let bad_out = dir.join(format!("sample-{tag}.bad.txt"));
+    match file_decrypt(
+        keys_dir,
+        key_version,
+        &enc,
+        &bad_out,
+        "TotallyWr0ng!Pass",
+        verifying,
+    ) {
+        Ok(()) => return Err(format!("[{tag}] wrong password decrypted the stream")),
+        Err(e) => println!("[{tag}] wrong password rejected: {e}"),
+    }
 
     let recovered = fs::read(&out).map_err(|e| e.to_string())?;
-    if recovered != payload {
-        return Err("file roundtrip mismatch".into());
+    if recovered != payload.as_bytes() {
+        return Err(format!("[{tag}] file roundtrip mismatch"));
     }
     println!(
-        "file roundtrip OK (sha256={})",
+        "[{tag}] file roundtrip OK (sha256={})",
         hex::encode(Sha256::digest(&recovered))
     );
     Ok(())
@@ -274,16 +493,14 @@ fn file_encrypt(
     output: &Path,
     mut password: String,
     key_version: &str,
+    algo: SymmetricAlgorithm,
+    signing_key: Option<(&PrivateKey, &str)>,
 ) -> Result<(), String> {
     let mut source = File::open(input).map_err(|e| format!("open {}: {e}", input.display()))?;
     let mut dest =
         File::create(output).map_err(|e| format!("create {}: {e}", output.display()))?;
 
-    let argon = Argon2Config {
-        memory_cost: crypt.config.argon2_memory_cost,
-        time_cost: crypt.config.argon2_time_cost,
-        parallelism: crypt.config.argon2_parallelism,
-    };
+    // Un seul destinataire : la clé publique gérée par cette instance IronCrypt.
     let recipients = vec![(crypt.public_key(), key_version)];
 
     encrypt_stream(
@@ -291,15 +508,25 @@ fn file_encrypt(
         &mut dest,
         &mut password,
         recipients,
-        None,
+        signing_key,
         &crypt.config.password_criteria,
-        argon,
-        true,
-        SymmetricAlgorithm::Aes256Gcm,
+        argon_from(crypt),
+        true, // hasher aussi le mot de passe dans les métadonnées sensibles
+        algo,
     )
     .map_err(|e| format!("encrypt_stream: {e}"))?;
 
-    println!("encrypted {} → {}", input.display(), output.display());
+    println!(
+        "encrypted {} → {} ({:?}{})",
+        input.display(),
+        output.display(),
+        algo,
+        if signing_key.is_some() {
+            ", signed"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 
@@ -309,14 +536,13 @@ fn file_decrypt(
     input: &Path,
     output: &Path,
     password: &str,
+    verifying_key: Option<&PublicKey>,
 ) -> Result<(), String> {
     let mut source = File::open(input).map_err(|e| format!("open {}: {e}", input.display()))?;
     let mut dest =
         File::create(output).map_err(|e| format!("create {}: {e}", output.display()))?;
 
-    let key_path = keys_dir.join(format!("private_key_{key_version}.pem"));
-    let private_key = load_any_private_key(key_path.to_str().unwrap_or_default(), None)
-        .map_err(|e| format!("load private key {}: {e}", key_path.display()))?;
+    let private_key = load_private(keys_dir, key_version)?;
 
     decrypt_stream(
         &mut source,
@@ -324,7 +550,7 @@ fn file_decrypt(
         &private_key,
         key_version,
         password,
-        None,
+        verifying_key,
     )
     .map_err(|e| format!("decrypt_stream: {e}"))?;
 
@@ -332,6 +558,15 @@ fn file_decrypt(
     Ok(())
 }
 
+fn load_private(keys_dir: &Path, key_version: &str) -> Result<PrivateKey, String> {
+    let key_path = keys_dir.join(format!("private_key_{key_version}.pem"));
+    let path_str = key_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF8 key path: {}", key_path.display()))?;
+    load_any_private_key(path_str, None).map_err(|e| format!("load private key {path_str}: {e}"))
+}
+
+/// Blob binaire en mémoire (utile pour petits secrets / configs, sans format stream).
 fn scenario_blob(crypt: &IronCrypt, input: Option<&Path>, password: &str) -> Result<(), String> {
     let data = match input {
         Some(path) => fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?,
@@ -357,6 +592,97 @@ fn scenario_blob(crypt: &IronCrypt, input: Option<&Path>, password: &str) -> Res
     Ok(())
 }
 
+/// Signature asymétrique (RSA-PSS ou ECDSA selon le type de clé).
+fn scenario_sign(crypt: &IronCrypt, message: &[u8]) -> Result<(), String> {
+    let signature = crypt
+        .sign(message)
+        .map_err(|e| format!("sign: {e}"))?;
+    println!("signature (base64, {} chars)", signature.len());
+
+    let ok = crypt
+        .verify(message, &signature)
+        .map_err(|e| format!("verify: {e}"))?;
+    if !ok {
+        return Err("valid signature failed verification".into());
+    }
+    println!("verify(original) → true");
+
+    // Altération d’un octet du message → la signature ne doit plus matcher.
+    let mut tampered = message.to_vec();
+    if let Some(b) = tampered.first_mut() {
+        *b ^= 0xff;
+    }
+    match crypt.verify(&tampered, &signature) {
+        Ok(true) => return Err("tampered message unexpectedly verified".into()),
+        Ok(false) => println!("verify(tampered) → false"),
+        Err(e) => println!("verify(tampered) → error (accepted): {e}"),
+    }
+
+    println!("sign/verify scenario OK");
+    Ok(())
+}
+
+/// Rotation de clé : blob chiffré sous v1, re-wrap de la clé symétrique sous v2.
+///
+/// Le ciphertext (données) ne change pas ; seul `recipient_info` est mis à jour.
+fn scenario_rotate(crypt: &IronCrypt, keys_dir: &Path, password: &str) -> Result<(), String> {
+    let plaintext = b"data that survives key rotation";
+    let json_v1 = crypt
+        .encrypt_binary_data(plaintext, password)
+        .map_err(|e| format!("encrypt_binary_data(v1): {e}"))?;
+
+    // Génère une nouvelle paire RSA v2 dans le même keystore.
+    let (priv_v2, pub_v2) =
+        generate_rsa_keys(2048).map_err(|e| format!("generate_rsa_keys(v2): {e}"))?;
+    let priv_path = keys_dir.join("private_key_v2.pem");
+    let pub_path = keys_dir.join("public_key_v2.pem");
+    save_keys_to_files(
+        &priv_v2,
+        &pub_v2,
+        priv_path.to_str().unwrap_or_default(),
+        pub_path.to_str().unwrap_or_default(),
+        None,
+    )
+    .map_err(|e| format!("save_keys_to_files(v2): {e}"))?;
+
+    let new_public = PublicKey::Rsa(pub_v2);
+    let json_v2 = crypt
+        .re_encrypt_data(&json_v1, &new_public, "v2")
+        .map_err(|e| format!("re_encrypt_data: {e}"))?;
+
+    // `decrypt_binary_data` lit la version dans le JSON et charge private_key_v2.pem.
+    let recovered = crypt
+        .decrypt_binary_data(&json_v2, password)
+        .map_err(|e| format!("decrypt_binary_data(v2): {e}"))?;
+    if recovered != plaintext {
+        return Err("rotated blob plaintext mismatch".into());
+    }
+
+    // L’ancienne clé v1 ne doit plus pouvoir déchiffrer l’enveloppe v2.
+    // (On force un chargement v1 en restaurant recipient_info serait artificiel ;
+    //  ici on vérifie surtout que v2 fonctionne de bout en bout.)
+    println!("key rotation v1 → v2 OK");
+    Ok(())
+}
+
+/// Politique de mot de passe : un mot faible doit être rejeté avant tout chiffrement.
+fn scenario_criteria() -> Result<(), String> {
+    let criteria = PasswordCriteria::default();
+
+    // Trop court / trop simple pour les defaults IronCrypt.
+    match criteria.validate("abc") {
+        Ok(()) => return Err("weak password unexpectedly accepted by PasswordCriteria".into()),
+        Err(e) => println!("weak password rejected as expected: {e}"),
+    }
+
+    criteria
+        .validate("LabStr0ng!Pass99")
+        .map_err(|e| format!("strong password rejected: {e}"))?;
+    println!("strong password accepted by PasswordCriteria");
+    Ok(())
+}
+
+/// Intégrité AEAD : flip d’un caractère du ciphertext base64 → échec attendu.
 fn scenario_negative(crypt: &IronCrypt, password: &str) -> Result<(), String> {
     let json = crypt
         .encrypt_binary_data(b"tamper-me", password)
@@ -364,6 +690,8 @@ fn scenario_negative(crypt: &IronCrypt, password: &str) -> Result<(), String> {
 
     let mut ed: EncryptedData =
         serde_json::from_str(&json).map_err(|e| format!("parse EncryptedData: {e}"))?;
+
+    // Altération minimale au milieu de la chaîne base64.
     let mut chars: Vec<u8> = ed.ciphertext.into_bytes();
     let mid = chars.len() / 2;
     if let Some(b) = chars.get_mut(mid) {
