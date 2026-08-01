@@ -9,3 +9,6 @@ ironcrypt.toml
 .DS_Store
 *.swp
 *~
+
+# IDE
+.idea/
